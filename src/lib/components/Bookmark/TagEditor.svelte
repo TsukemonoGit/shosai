@@ -15,7 +15,8 @@
 	}
 	let { initTag, onConformEditTag, isOpen = $bindable(false) }: Props = $props();
 
-	const FormComponent = (() => {
+	// initTag はリスト切替などで後から変わるため、フォーム選択も追従させる
+	const FormComponent = $derived.by(() => {
 		switch (initTag[0]) {
 			case 'e':
 				return BookmarkFormE;
@@ -28,7 +29,7 @@
 			default:
 				return null;
 		}
-	})();
+	});
 
 	function handleFormSubmit(formData: string[]) {
 		isOpen = false;
@@ -56,7 +57,10 @@
 
 			<div class="pt-7 pb-11">
 				{#if FormComponent}
-					<FormComponent onSubmit={handleFormSubmit} initialTag={initTag} />
+					<!-- 同じ key の行が別ブックマークで再利用されても、入力欄の初期値が残らないようにする -->
+					{#key JSON.stringify(initTag)}
+						<FormComponent onSubmit={handleFormSubmit} initialTag={initTag} />
+					{/key}
 				{:else}
 					<p>{$t('bookmarkEdit.noForm')}</p>
 				{/if}

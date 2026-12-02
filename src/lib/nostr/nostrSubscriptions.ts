@@ -4,6 +4,7 @@ import {
 	createRxForwardReq,
 	uniq,
 	type AcceptableDefaultRelaysConfig,
+	type ConnectionState,
 	type EventPacket,
 	type OkPacket,
 	createUniq
@@ -19,7 +20,7 @@ import {
 import { verifier } from '@rx-nostr/crypto';
 import * as Nostr from 'nostr-typedef';
 import { createTie } from './operators';
-import { bookmarkableTagsSet, defaultRelays } from '$lib/utils/constants';
+import { bookmarkableTagsSet, defaultRelays, relaySearchRelays } from '$lib/utils/constants';
 import { bookmarkItemsMap, type BookmarkItem } from '$lib/types/bookmark.svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { relayStateMap } from '$lib/utils/stores.svelte';
@@ -53,38 +54,205 @@ export function serRelays(relays: AcceptableDefaultRelaysConfig) {
 	rxNostr.setDefaultRelays(relays);
 }
 
-// 最新の kind:10002 を取得し、relay list を返す
-export async function fetchLatestRelayList(
-	pubkey: string,
-	timeoutMs = 7000
-): Promise<Nostr.Event | null> {
-	return new Promise((resolve, reject) => {
-		if (!rxNostr) return reject('rxNostr not initialized');
+// リレーごとの kind:10002 取得状況
+export type RelayProbeDiagnostic = {
+	url: string;
+	connection: ConnectionState;
+	reachedEose: boolean;
+	receivedEvent: boolean;
+	error?: string;
+};
 
-		let event: Nostr.Event;
+export type RelayListFetchResult = {
+	event: Nostr.Event | null;
+	// search: 検索リレーで見つかった / default: デフォルトリレーで見つかった / none: 見つからなかった
+	source: 'search' | 'default' | 'none';
+	searchDiagnostics: RelayProbeDiagnostic[];
+	defaultDiagnostics: RelayProbeDiagnostic[];
+};
+
+// rx-nostr 内部の URL 正規化（末尾スラッシュ除去など）に合わせる
+function normalizeRelayUrl(url: string): string {
+	try {
+		const parsed = new URL(url.trim());
+		parsed.hash = '';
+		try {
+			parsed.pathname = decodeURI(parsed.pathname);
+		} catch {
+			// decode できない場合はそのまま
+		}
+		parsed.pathname = parsed.pathname.replace(/\/$/, '');
+		parsed.hostname = parsed.hostname.replace(/\.$/, '');
+		parsed.searchParams.sort();
+		try {
+			parsed.search = decodeURIComponent(parsed.search);
+		} catch {
+			// decode できない場合はそのまま
+		}
+		let normalized = parsed.toString();
+		if (!parsed.search) normalized = normalized.replace(/\/$/, '');
+		return normalized;
+	} catch {
+		return url.trim();
+	}
+}
+
+function isTerminalConnectionState(state: ConnectionState): boolean {
+	return state === 'error' || state === 'rejected' || state === 'terminated';
+}
+
+function relayDiagnosticLabel(diagnostic: RelayProbeDiagnostic): string {
+	if (diagnostic.receivedEvent) return 'event received';
+	if (diagnostic.reachedEose) return 'no data (EOSE)';
+	if (isTerminalConnectionState(diagnostic.connection)) {
+		return `connection failed (${diagnostic.connection})`;
+	}
+	if (diagnostic.connection === 'connected') return 'no response (timeout)';
+	return `unreachable (${diagnostic.connection})`;
+}
+
+export function summarizeRelayDiagnostics(diagnostics: RelayProbeDiagnostic[]): {
+	failed: number;
+	noResponse: number;
+	empty: number;
+} {
+	let failed = 0;
+	let noResponse = 0;
+	let empty = 0;
+	for (const diagnostic of diagnostics) {
+		if (diagnostic.receivedEvent) continue;
+		if (isTerminalConnectionState(diagnostic.connection)) {
+			failed++;
+		} else if (diagnostic.reachedEose) {
+			empty++;
+		} else {
+			noResponse++;
+		}
+	}
+	return { failed, noResponse, empty };
+}
+
+function logRelayDiagnostics(phase: string, diagnostics: RelayProbeDiagnostic[]) {
+	if (diagnostics.length === 0) return;
+	console.groupCollapsed(`[kind:10002] ${phase} relays (${diagnostics.length})`);
+	console.table(
+		diagnostics.map((diagnostic) => ({
+			relay: diagnostic.url,
+			status: relayDiagnosticLabel(diagnostic),
+			connection: diagnostic.connection,
+			eose: diagnostic.reachedEose,
+			event: diagnostic.receivedEvent,
+			error: diagnostic.error ?? ''
+		}))
+	);
+	console.groupEnd();
+}
+
+// 指定したリレー群から最新の kind:10002 を取得し、リレーごとの状態も返す
+function probeRelayList(
+	pubkey: string,
+	relays: string[],
+	timeoutMs: number
+): Promise<{ event: Nostr.Event | null; diagnostics: RelayProbeDiagnostic[] }> {
+	if (relays.length === 0) {
+		return Promise.resolve({ event: null, diagnostics: [] });
+	}
+
+	return new Promise((resolve) => {
+		const diagnostics = new Map<string, RelayProbeDiagnostic>(
+			relays.map((url) => [
+				normalizeRelayUrl(url),
+				{
+					url,
+					connection: 'initialized',
+					reachedEose: false,
+					receivedEvent: false
+				}
+			])
+		);
+		let latestEvent: Nostr.Event | null = null;
+		let settled = false;
+		let targetSubId: string | undefined;
+
 		const req = createRxBackwardReq();
+
+		// この REQ の subId を控えて、他の購読の EOSE を拾わないようにする
+		const outgoingSub = rxNostr.createOutgoingMessageObservable().subscribe(({ to, message }) => {
+			if (targetSubId || !diagnostics.has(normalizeRelayUrl(to))) return;
+			if (Array.isArray(message) && message[0] === 'REQ' && typeof message[1] === 'string') {
+				targetSubId = message[1];
+			}
+		});
+
+		const connectionSub = rxNostr.createConnectionStateObservable().subscribe(({ from, state }) => {
+			const diagnostic = diagnostics.get(from);
+			if (!diagnostic) return;
+			diagnostic.connection = state;
+			maybeFinish();
+		});
+
+		const messageSub = rxNostr.createAllMessageObservable().subscribe((packet) => {
+			const diagnostic = diagnostics.get(packet.from);
+			if (!diagnostic) return;
+			if (targetSubId && 'subId' in packet && packet.subId !== targetSubId) return;
+			if (packet.type === 'EOSE') {
+				// EOSE まで来てイベントが無ければ「リレーは生きているがデータが無い」
+				diagnostic.reachedEose = true;
+				maybeFinish();
+			}
+		});
+
+		const errorSub = rxNostr.createAllErrorObservable().subscribe(({ from, reason }) => {
+			const diagnostic = diagnostics.get(from);
+			if (!diagnostic) return;
+			diagnostic.error = reason instanceof Error ? reason.message : String(reason);
+		});
+
 		const sub = rxNostr
-			.use(req)
+			.use(req, { relays })
 			.pipe(tie, uniq())
 			.subscribe({
 				next: (packet) => {
+					if (targetSubId && packet.subId !== targetSubId) return;
+					const diagnostic = diagnostics.get(normalizeRelayUrl(packet.from));
+					if (diagnostic) diagnostic.receivedEvent = true;
 					const evt = packet.event;
 					if (!evt) return;
-					if (!event || evt.created_at > event.created_at) event = evt;
+					if (!latestEvent || evt.created_at > latestEvent.created_at) latestEvent = evt;
 				},
-				error: () => {
-					resolve(event);
-				},
-				complete: () => {
-					resolve(event);
-				}
+				error: () => finish(),
+				complete: () => finish()
 			});
 
-		// タイムアウト処理
-		setTimeout(() => {
-			resolve(event);
+		const timer = setTimeout(() => finish(), timeoutMs);
+
+		function finish() {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			outgoingSub.unsubscribe();
+			connectionSub.unsubscribe();
+			messageSub.unsubscribe();
+			errorSub.unsubscribe();
 			sub.unsubscribe();
-		}, timeoutMs);
+			req.over();
+			// 最終的な接続状態を取り直す
+			for (const [normalizedUrl, diagnostic] of diagnostics) {
+				const status = rxNostr.getRelayStatus(normalizedUrl);
+				if (status) diagnostic.connection = status.connection;
+			}
+			resolve({ event: latestEvent, diagnostics: [...diagnostics.values()] });
+		}
+
+		function maybeFinish() {
+			if (settled) return;
+			// 全リレーが EOSE か接続失敗になったら待たずに終了する
+			const allFinished = [...diagnostics.values()].every(
+				(diagnostic) => diagnostic.reachedEose || isTerminalConnectionState(diagnostic.connection)
+			);
+			if (allFinished) finish();
+		}
+
 		req.emit([
 			{
 				kinds: [10002],
@@ -93,6 +261,45 @@ export async function fetchLatestRelayList(
 			}
 		]);
 	});
+}
+
+// 最新の kind:10002 を取得する。まず検索リレー、ダメならデフォルトリレーにフォールバックする。
+export async function fetchLatestRelayList(
+	pubkey: string,
+	options: {
+		searchRelays?: string[];
+		fallbackRelays?: string[];
+		timeoutMs?: number;
+	} = {}
+): Promise<RelayListFetchResult> {
+	const {
+		searchRelays = relaySearchRelays,
+		fallbackRelays = Object.keys(rxNostr.getDefaultRelays()),
+		timeoutMs = 5000
+	} = options;
+
+	const search = await probeRelayList(pubkey, searchRelays, timeoutMs);
+	logRelayDiagnostics('search', search.diagnostics);
+	if (search.event) {
+		return {
+			event: search.event,
+			source: 'search',
+			searchDiagnostics: search.diagnostics,
+			defaultDiagnostics: []
+		};
+	}
+
+	const fallback = fallbackRelays.length
+		? await probeRelayList(pubkey, fallbackRelays, timeoutMs)
+		: { event: null, diagnostics: [] as RelayProbeDiagnostic[] };
+	logRelayDiagnostics('default', fallback.diagnostics);
+
+	return {
+		event: fallback.event,
+		source: fallback.event ? 'default' : 'none',
+		searchDiagnostics: search.diagnostics,
+		defaultDiagnostics: fallback.diagnostics
+	};
 }
 function generateAtag(event: Nostr.Event): string {
 	const dTag = event.tags.find((tag) => tag[0] === 'd')?.[1];

@@ -10,6 +10,7 @@
 		summarizeRelayDiagnostics
 	} from '$lib/nostr/nostrSubscriptions';
 	import { kind10002, queryClient } from '$lib/utils/stores.svelte';
+	import { defaultRelays } from '$lib/utils/constants';
 	import { toastStore } from '$lib/utils/util';
 	import { QueryClient, QueryClientProvider, type QueryClientConfig } from '@tanstack/svelte-query';
 	import { t } from '@konemono/svelte5-i18n';
@@ -27,6 +28,7 @@
 			if (!data.pubkey) return;
 
 			resetNostr();
+			kind10002.set(null);
 
 			isLoadingRelays = true;
 			progress = 0;
@@ -39,7 +41,9 @@
 
 			if (result.event) {
 				kind10002.set(result.event);
-				serRelays(result.event.tags);
+				// rタグが無い10002はリレーリストとして使えないのでデフォルトに戻す
+				const relayTags = result.event.tags.filter((tag) => tag[0] === 'r' && tag[1]);
+				serRelays(relayTags.length > 0 ? relayTags : defaultRelays);
 
 				// 検索リレーでは見つからず、デフォルトリレーで見つかった場合は理由を出す
 				if (result.source === 'default') {
@@ -52,6 +56,8 @@
 				}
 			} else {
 				// 10002 が無くてもデフォルトリレーでブックマーク取得を試みる
+				// 前のユーザーのリレー設定が残らないよう、先にデフォルトへ戻す
+				serRelays(defaultRelays);
 				const { failed, noResponse, empty } = summarizeRelayDiagnostics(result.searchDiagnostics);
 				toastStore.error({
 					title: $t('relay.notFound'),

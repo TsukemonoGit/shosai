@@ -210,12 +210,19 @@ function probeRelayList(
 
 		const sub = rxNostr
 			.use(req, { relays })
-			.pipe(tie, uniq())
-			.subscribe({
-				next: (packet) => {
+			.pipe(
+				tie,
+				// uniq() は同じイベントを2件目以降のリレーから落とすため、
+				// リレーごとの受信記録は uniq() より前で更新する
+				tap((packet) => {
 					if (targetSubId && packet.subId !== targetSubId) return;
 					const diagnostic = diagnostics.get(normalizeRelayUrl(packet.from));
 					if (diagnostic) diagnostic.receivedEvent = true;
+				}),
+				uniq()
+			)
+			.subscribe({
+				next: (packet) => {
 					const evt = packet.event;
 					if (!evt) return;
 					if (!latestEvent || evt.created_at > latestEvent.created_at) latestEvent = evt;

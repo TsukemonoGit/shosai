@@ -6,9 +6,12 @@
 		subscribeBookmarkData,
 		serRelays,
 		relaysReconnectChallenge,
-		resetNostr
+		resetNostr,
+		summarizeRelayDiagnostics
 	} from '$lib/nostr/nostrSubscriptions';
 	import { kind10002, queryClient } from '$lib/utils/stores.svelte';
+	import { defaultRelays } from '$lib/utils/constants';
+	import { toastStore } from '$lib/utils/util';
 	import { QueryClient, QueryClientProvider, type QueryClientConfig } from '@tanstack/svelte-query';
 	import { t } from '@konemono/svelte5-i18n';
 
@@ -25,22 +28,47 @@
 			if (!data.pubkey) return;
 
 			resetNostr();
+			kind10002.set(null);
 
 			isLoadingRelays = true;
 			progress = 0;
 			loadingMessage = $t('relay.loadingRelayList');
 
 			progress = 30;
-			const relayEvent = await fetchLatestRelayList(data.pubkey);
+			const result = await fetchLatestRelayList(data.pubkey);
 
-			if (relayEvent && isMounted) {
-				kind10002.set(relayEvent);
-				serRelays(relayEvent.tags);
+			if (!isMounted) return;
 
-				progress = 70;
-				loadingMessage = $t('relay.loadingBookmarkData');
-				subscribeBookmarkData(data.pubkey);
+			if (result.event) {
+				kind10002.set(result.event);
+				// rタグが無い10002はリレーリストとして使えないのでデフォルトに戻す
+				const relayTags = result.event.tags.filter((tag) => tag[0] === 'r' && tag[1]);
+				serRelays(relayTags.length > 0 ? relayTags : defaultRelays);
+
+				// 検索リレーでは見つからず、デフォルトリレーで見つかった場合は理由を出す
+				if (result.source === 'default') {
+					const { failed, noResponse, empty } = summarizeRelayDiagnostics(result.searchDiagnostics);
+					toastStore.warning({
+						title: $t('relay.searchFallback'),
+						description: $t('relay.searchFallbackDetail', { failed, noResponse, empty }),
+						duration: 15000
+					});
+				}
+			} else {
+				// 10002 が無くてもデフォルトリレーでブックマーク取得を試みる
+				// 前のユーザーのリレー設定が残らないよう、先にデフォルトへ戻す
+				serRelays(defaultRelays);
+				const { failed, noResponse, empty } = summarizeRelayDiagnostics(result.searchDiagnostics);
+				toastStore.error({
+					title: $t('relay.notFound'),
+					description: $t('relay.notFoundDetail', { failed, noResponse, empty }),
+					duration: 15000
+				});
 			}
+
+			progress = 70;
+			loadingMessage = $t('relay.loadingBookmarkData');
+			subscribeBookmarkData(data.pubkey);
 
 			progress = 100;
 			isLoadingRelays = false;

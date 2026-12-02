@@ -19,7 +19,11 @@
   },
   "relay": {
     "loadingRelayList": "リレーリストを取得中...",
-    "loadingBookmarkData": "ブックマークデータを取得中..."
+    "loadingBookmarkData": "ブックマークデータを取得中...",
+    "searchFallback": "サーチリレーでは取得できず、デフォルトリレーから取得しました",
+    "searchFallbackDetail": "接続失敗: {failed} / 応答なし: {noResponse} / データなし: {empty}",
+    "notFound": "リレーリスト（kind 10002）が見つかりませんでした",
+    "notFoundDetail": "接続失敗: {failed} / 応答なし: {noResponse} / データなし: {empty}。デフォルトリレーでブックマークを取得します。"
   },
   "bookmark": {
     "menu": "メニュー",

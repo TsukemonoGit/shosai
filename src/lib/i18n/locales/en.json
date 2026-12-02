@@ -19,7 +19,11 @@
   },
   "relay": {
     "loadingRelayList": "Loading relay list...",
-    "loadingBookmarkData": "Loading bookmark data..."
+    "loadingBookmarkData": "Loading bookmark data...",
+    "searchFallback": "Could not fetch from search relays; using default relays",
+    "searchFallbackDetail": "Connection failed: {failed} / No response: {noResponse} / No data: {empty}",
+    "notFound": "Relay list (kind 10002) not found",
+    "notFoundDetail": "Connection failed: {failed} / No response: {noResponse} / No data: {empty}. Fetching bookmarks from default relays."
   },
   "bookmark": {
     "menu": "Menu",
